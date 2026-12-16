@@ -1,0 +1,4 @@
+setup/opensubtitles.json
+setup/__pycache__/
+*.retry
+.ansible/

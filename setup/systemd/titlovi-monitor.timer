@@ -1,0 +1,10 @@
+[Unit]
+Description=Provera novih video fajlova na pet minuta
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

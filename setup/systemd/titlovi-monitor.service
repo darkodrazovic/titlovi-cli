@@ -1,0 +1,7 @@
+[Unit]
+Description=Pretraga titlova za nove video fajlove
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -u %h/.local/lib/titlovi-cli/setup/monitor.py
+TimeoutStartSec=infinity
