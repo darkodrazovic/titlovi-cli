@@ -114,7 +114,7 @@ def organize_download(path):
     """Video u podfolderu ~/Downloads: preimenuje folder u "Naziv (godina)" i čisti ga.
 
     Video direktno u ~/Downloads ovde se ne dira; premešta ga move_to_movie_folder
-    tek kad je titl pronađen.
+    tek kad je titl pronađen ili kad video već ima ugrađen titl.
     """
     place = downloads_place(path)
     if not place:
@@ -251,6 +251,78 @@ def reset_time(value):
     return time.time() + 86400
 
 
+def remember_embedded(path, seen, embedded):
+    """Ugrađen titl je dovoljan: premešta film u njegov folder i pamti ga pod novom putanjom."""
+    old_key = str(path)
+    if ORGANIZE_DOWNLOADS:
+        path = move_to_movie_folder(path)
+    seen.pop(old_key, None)
+    seen[str(path)] = embedded[str(path)] = signature(path)
+    return path
+
+
+AI_CHECKS_PER_SCAN = 5  # da se posle prevoda cele serije pretrage rasporede
+
+
+def ai_candidates(roots, checked):
+    """Video sa AI prevodom kome je prošlo RETRY_INTERVAL od prevoda ili poslednje provere."""
+    now = time.time()
+    for folder in roots:
+        for base, files in t.video_folders(folder, onerror=lambda e: None):
+            for name in sorted(files):
+                path = Path(base) / name
+                if path.suffix[1:].lower() not in t.VIDEO:
+                    continue
+                try:
+                    ai = signature(path) and t.ai_subtitle(path)
+                    if not ai:
+                        continue
+                    made = ai.stat().st_mtime
+                except OSError:
+                    continue
+                last = checked.get(str(path), 0)
+                last = max(made, last if isinstance(last, (int, float)) else 0)
+                if now - made < t.RETRY_LIFETIME and now - last >= t.RETRY_INTERVAL:
+                    yield path
+
+
+def upgrade_ai(roots, state, api):
+    """Povremeno traži pravi titl za video koji ima samo AI prevod. Vraća broj zamenjenih."""
+    old = state.get('ai_checked')
+    checked = state['ai_checked'] = {
+        key: value for key, value in (old.items() if isinstance(old, dict) else ()) if Path(key).exists()}
+    replaced = 0
+    for path in list(ai_candidates(roots, checked))[:AI_CHECKS_PER_SCAN]:
+        if not os.access(path.parent, os.W_OK) or not idle(path):
+            continue
+        t.report('Tražim pravi titl umesto AI prevoda:', path)
+        if api is None:
+            api = t.API()
+        found = t.replace_ai(api, path)
+        checked[str(path)] = time.time()
+        replaced += bool(found)
+        if api.exhausted is True:
+            state['until'] = reset_time(api.reset_utc)
+            break
+    return replaced
+
+
+def pause_after(exc, state):
+    """Pauza posle greške servera ili mreže."""
+    if isinstance(exc, HTTPError):
+        t.report(t.http_message(exc))
+        if exc.code == 406:
+            state['until'] = reset_time(getattr(exc, 'reset_utc', None))
+        else:
+            state['until'] = time.time() + (3600 if exc.code in (401, 403) else 900)
+    else:
+        t.report('Provera nije završena:', exc)
+        state['until'] = time.time() + 900
+
+
+FAILURES = (OSError, ValueError, KeyError, EOFError, subprocess.TimeoutExpired)  # HTTPError je OSError
+
+
 def scan(roots, state):
     if state.get('until', 0) > time.time():
         t.report('Pauza traje do', datetime.fromtimestamp(state['until']))
@@ -293,7 +365,7 @@ def scan(roots, state):
                 seen[key] = sig
             languages, inside = t.search_languages(path)
             if not languages:
-                embedded[key] = sig
+                path = remember_embedded(path, seen, embedded)
                 t.report(f'Ugrađen titl [{inside}], ne tražim: {path}')
                 continue
             t.report('Proveravam:', path)
@@ -306,7 +378,7 @@ def scan(roots, state):
             if not ready(path, sig):
                 continue
             if not match and inside:
-                embedded[key] = sig
+                path = remember_embedded(path, seen, embedded)
                 t.report(f'Ugrađen titl [{inside}] ostaje, boljeg nema: {path}')
             elif match:
                 lang, file_id = match
@@ -325,17 +397,14 @@ def scan(roots, state):
             if api.exhausted is True:
                 state['until'] = reset_time(api.reset_utc)
                 break
-        except HTTPError as exc:
-            t.report(t.http_message(exc))
-            if exc.code == 406:
-                state['until'] = reset_time(getattr(exc, 'reset_utc', None))
-            else:
-                state['until'] = time.time() + (3600 if exc.code in (401, 403) else 900)
+        except FAILURES as exc:
+            pause_after(exc, state)
             break
-        except (OSError, ValueError, KeyError, EOFError, subprocess.TimeoutExpired) as exc:
-            t.report('Provera nije završena:', exc)
-            state['until'] = time.time() + 900
-            break
+    if state.get('until', 0) <= time.time():
+        try:
+            saved += upgrade_ai(roots, state, api)
+        except FAILURES as exc:
+            pause_after(exc, state)
     t.rename_folders()
     t.report(f'Čeka potvrdu stabilnosti: {waiting}, bez prava upisa: {blocked}, '
              f'pokrenuto pretraga za video fajlove: {searches}, preuzeto: {saved}')

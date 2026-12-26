@@ -15,6 +15,8 @@ if os.environ.get("FAKE_FAIL") == "1":
     sys.stderr.write("error: audio extraction failed\n")
     sys.exit(1)
 shift = float(os.environ.get("FAKE_SHIFT", "0"))
+if "--no-split" in sys.argv:
+    shift = float(os.environ.get("FAKE_WHOLE", shift))
 data = open(inc, encoding="utf-8").read()
 def move(m):
     h, mi, s, ms = map(int, m.groups())
@@ -329,6 +331,41 @@ class TestTitlovi(TestCase):
             api.call.return_value = rows((1, 900, dict(foreign_parts_only=True)))
             self.assertIsNone(t.choose(api, movie, ['hr']))
 
+    def test_any_language_takes_most_downloaded(self):
+        movie = self.path.rename(self.path.parent / 'Pod.2022.mkv')
+        api = Mock()
+        def row(file_id, language, downloads, **extra):
+            return {'attributes': dict(language=language, files=[dict(file_id=file_id)], download_count=downloads,
+                    feature_details=dict(feature_type='Movie', title='Pod', year=2022), **extra)}
+        api.call.return_value = {'data': [row(1, 'de', 50, from_trusted=True), row(2, 'pt-BR', 900),
+                                          row(3, 'pl', 5000, ai_translated=True)]}
+        with patch('titlovi.video_info', return_value=(None, None)):
+            self.assertEqual(t.choose(api, movie, [t.ANY_LANGUAGE]), ('pt-BR', 2))
+        route = api.call.call_args.args[0]
+        self.assertIn('order_by=download_count', route)
+        self.assertNotIn('languages=', route)
+
+    def test_series_imdb_id_from_nfo(self):
+        episode = self.path.rename(self.path.parent / "L'Effondrement S01E04.mkv")
+        nfo = episode.parent / 'tvshow.nfo'
+        nfo.write_text("<tvshow><title>L'Effondrement</title><imdb_id>tt11248266</imdb_id></tvshow>")
+        self.assertEqual(t.search_params(episode)['parent_imdb_id'], '11248266')
+        api = Mock()
+        def item(parent_id):
+            return {'data': [{'attributes': dict(language='fr', files=[dict(file_id=4)], feature_details=dict(
+                feature_type='Episode', parent_title='The Collapse', parent_imdb_id=parent_id,
+                season_number=1, episode_number=4))}]}
+        with patch('titlovi.video_info', return_value=(None, None)):
+            api.call.return_value = item(11248266)
+            self.assertEqual(t.choose(api, episode, ['fr']), ('fr', 4))
+            self.assertIn('parent_imdb_id=11248266', api.call.call_args.args[0])
+            self.assertNotIn('query=', api.call.call_args.args[0])
+            api.call.return_value = item(999)  # druga serija; na kraju se proba i po nazivu
+            self.assertIsNone(t.choose(api, episode, ['fr']))
+            self.assertIn('query=', api.call.call_args.args[0])
+        nfo.write_text('<tvshow><title>Druga serija</title><imdb_id>tt11248266</imdb_id></tvshow>')
+        self.assertNotIn('parent_imdb_id', t.search_params(episode))
+
     def test_embedded_subtitles(self):
         import json, subprocess
         def ffprobe(streams):
@@ -370,6 +407,8 @@ class TestTitlovi(TestCase):
         self.assertEqual(t.to_utf8(latin.encode()), (latin.encode(), None))
         self.assertEqual(t.to_utf8(latin.encode('cp1250')), (latin.encode(), 'CP1250'))
         self.assertEqual(t.to_utf8(cyrillic.encode('cp1251')), (cyrillic.encode(), 'CP1251'))
+        for lang, text in (('es', '¿Señor? Mañana'), ('fr', 'Où est le garçon, œuvre'), ('it', 'Perché è così')):
+            self.assertEqual(t.to_utf8(text.encode('cp1252'), lang), (text.encode(), 'CP1252'))
         self.assertEqual(t.to_utf8(b'\xff\xfe' + latin.encode('utf-16-le')), (latin.encode(), 'UTF-16-LE'))
         api = Mock()
         api.call.return_value = {'link': 'https://example.com/file'}
@@ -462,11 +501,58 @@ class TestTitlovi(TestCase):
             with patch('titlovi.alass_path', return_value=self.fake_alass(2.0)) as tool:
                 self.assertFalse(t.sync_audio(self.path, short))
 
+    def test_sync_falls_back_to_whole_shift(self):
+        target = self.srt_file()
+        with patch('titlovi.video_info', return_value=(23.976, 3600.0)), patch('builtins.print'), \
+                patch('titlovi.alass_path', return_value=self.fake_alass(900.0)):
+            before = target.read_bytes()
+            for whole in ('117', '-11'):
+                with patch.dict(t.os.environ, FAKE_WHOLE=whole):
+                    self.assertFalse(t.sync_audio(self.path, target))
+                    self.assertEqual(target.read_bytes(), before)
+            measured = []
+            with patch.dict(t.os.environ, FAKE_WHOLE='4'):
+                self.assertTrue(t.sync_audio(self.path, target, measured=measured))
+            self.assertIn(b'00:01:04,000 --> 00:01:06,000', target.read_bytes())
+            self.assertEqual(measured, [])
+
+    def test_replace_ai(self):
+        folder = self.path.parent
+        ai = folder / (self.path.stem + '.sr.ai.srt')
+        self.assertIsNone(t.ai_subtitle(self.path))
+        ai.write_text('ai')
+        self.assertEqual(t.ai_subtitle(self.path), ai)
+        (folder / (self.path.stem + '.en.srt')).write_text('en')
+        self.assertEqual(t.ai_subtitle(self.path), ai)
+        api = Mock(chosen_exact=False)
+        with patch('titlovi.choose', return_value=None), patch('builtins.print'):
+            self.assertIsNone(t.replace_ai(api, self.path))
+        with patch('titlovi.choose', return_value=('hr', 5)), patch('titlovi.repair'), patch('builtins.print'):
+            with patch('titlovi.download', side_effect=ValueError), self.assertRaises(ValueError):
+                t.replace_ai(api, self.path)
+            self.assertTrue(ai.exists())
+            with patch('titlovi.download', side_effect=lambda a, i, target: target.write_text('pravi')):
+                target = t.replace_ai(api, self.path)
+        self.assertEqual(target.read_text(), 'pravi')
+        self.assertFalse(ai.exists())
+        self.assertEqual((folder / (ai.name + '.bak')).read_text(), 'ai')
+        ai.write_text('ai')
+        self.assertIsNone(t.ai_subtitle(self.path))  # pravi titl već postoji
+
     def test_sync_verdict_rejects_fragments(self):
         old = [(100.0 * i, 100.0 * i + 2) for i in range(1, 61)]
         blocks = lambda size: [(a + (i // size) % 2 * 3, b + (i // size) % 2 * 3) for i, (a, b) in enumerate(old)]
         self.assertIsNotNone(t.sync_verdict(old, blocks(10), 7200))  # 5 prelaza
         self.assertIsNone(t.sync_verdict(old, blocks(5), 7200))      # 11 prelaza
+
+    def test_sync_verdict_rejects_uneven_shift(self):
+        old = [(100.0 * i, 100.0 * i + 2) for i in range(1, 61)]
+        tail = lambda first, rest: [(a + (first if i < 30 else rest), b + (first if i < 30 else rest))
+                                    for i, (a, b) in enumerate(old)]
+        self.assertIsNotNone(t.sync_verdict(old, tail(40, 40), 7200))   # ceo titl kasni
+        self.assertIsNotNone(t.sync_verdict(old, tail(-1, 8), 7200))
+        self.assertIsNone(t.sync_verdict(old, tail(0, 44.9), 7200))
+        self.assertIsNone(t.sync_verdict(old, tail(-6, 6), 7200))
 
     def test_describe_shifts(self):
         old = [(100.0 * i, 100.0 * i + 2) for i in range(1, 61)]

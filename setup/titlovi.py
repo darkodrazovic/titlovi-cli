@@ -125,6 +125,26 @@ def movie_info(path, title, year):
             return str(int(raw.removeprefix('tt'))), next((n for n in names if n), title)
 
 
+def series_imdb_id(path, title):
+    """IMDb broj serije iz tvshow.nfo (folder epizode ili folder iznad), ako se naziv poklapa."""
+    for folder in (path.parent, path.parent.parent):
+        file = folder / 'tvshow.nfo'
+        try:
+            if file.is_symlink() or not file.is_file() or file.stat().st_size > 1_000_000:
+                continue
+            root = ET.parse(file).getroot()
+        except (ET.ParseError, OSError, LookupError, ValueError):
+            continue
+        if root.tag != 'tvshow' or not any(
+                series_matches(title, root.findtext(k, '')) for k in ('title', 'originaltitle')):
+            continue
+        raw = (root.findtext('imdb_id') or root.findtext('imdbid')
+               or root.findtext("uniqueid[@type='imdb']") or '').strip()
+        if re.fullmatch(r'(?:tt)?[0-9]{5,12}', raw):
+            return str(int(raw.removeprefix('tt')))
+    return None
+
+
 def search_params(path):
     name = re.sub(r'[._]+', ' ', path.stem.lower()).strip()
     params = {}
@@ -144,7 +164,11 @@ def search_params(path):
     title = name.strip(' []()-')
     if title:
         params['query'] = title
-        if not episode:
+        if episode:
+            series = series_imdb_id(path, title)
+            if series:
+                params['parent_imdb_id'] = series
+        else:
             info = movie_info(path, title, params.get('year'))
             if info:
                 params['imdb_id'], params['query'] = info
@@ -563,6 +587,10 @@ SYNC_MAX_SHIFT = 600
 SYNC_NOTICEABLE = 0.15
 SYNC_TIMEOUT = 1800
 SYNC_MAX_JUMPS = 8  # pouzdan rezultat ima samo nekoliko celina (npr. reklamni prekidi)
+SYNC_MAX_SPREAD = 10  # sekundi između najmanjeg i najvećeg pomeraja; više od toga je po pravilu alass-ova greška
+
+# Drugi pokušaj, jedan pomeraj za ceo titl. Kad alass promaši, promaši za desetine sekundi, pa se veruje samo malom.
+SYNC_WHOLE_MAX_SHIFT = 10
 
 
 def cue_times(data):
@@ -581,6 +609,8 @@ def sync_verdict(old, new, duration):
     if duration and max(end for _, end in new) > duration + TIMING_SLACK:
         return None
     if shift_jumps(shifts) > SYNC_MAX_JUMPS:
+        return None
+    if max(shifts) - min(shifts) > SYNC_MAX_SPREAD:
         return None
     return shifts
 
@@ -609,12 +639,29 @@ def describe_shifts(old, new):
     return text
 
 
+def run_alass(tool, path, target, *options):
+    """Titl usklađen alass-om (bajtovi) ili None uz upozorenje."""
+    with tempfile.TemporaryDirectory(prefix='titlovi-sync-') as work:
+        output = Path(work) / 'uskladjen.srt'
+        result = subprocess.run([tool, '--disable-fps-guessing', *options, str(path), str(target), str(output)],
+                                capture_output=True, timeout=SYNC_TIMEOUT,
+                                preexec_fn=lambda: os.nice(10))
+        if result.returncode != 0 or not output.is_file():
+            detail = result.stderr.decode(errors='replace').strip().splitlines()
+            report('  Upozorenje: usklađivanje po zvuku nije uspelo' + (f': {detail[-1][:200]}' if detail else '.'))
+            return None
+        return output.read_bytes()
+
+
 def sync_audio(path, target, backup=False, measured=None):
     """Usklađuje titl sa govorom u videu pomoću programa alass.
 
     FPS ispravlja fit_timing, pa je alass-ovo pogađanje FPS-a isključeno: ono ume da
     titl sa ispravnom brzinom izlomi na desetine komada. Rezultat se prihvata samo ako je
-    verodostojan (isti broj replika, razuman pomeraj, malo prelaza, ne prelazi kraj videa). Inače titl ostaje kakav je. Vraća True ako je titl izmenjen.
+    verodostojan (isti broj replika, razuman pomeraj, malo prelaza, sličan pomeraj
+    svih delova, ne prelazi kraj videa). Inače se proba jedan pomeraj za ceo titl, a ako ni on
+    nije verodostojan ili je veći od SYNC_WHOLE_MAX_SHIFT, titl ostaje kakav je.
+    Vraća True ako je titl izmenjen.
     """
     tool = alass_path()
     if not tool:
@@ -626,17 +673,19 @@ def sync_audio(path, target, backup=False, measured=None):
             return False
         duration = video_info(path)[1]
         report(f'  Usklađujem titl po zvuku: {target.name}', flush=True)
-        with tempfile.TemporaryDirectory(prefix='titlovi-sync-') as work:
-            output = Path(work) / 'uskladjen.srt'
-            result = subprocess.run([tool, '--disable-fps-guessing', str(path), str(target), str(output)],
-                                    capture_output=True, timeout=SYNC_TIMEOUT,
-                                    preexec_fn=lambda: os.nice(10))
-            if result.returncode != 0 or not output.is_file():
-                detail = result.stderr.decode(errors='replace').strip().splitlines()
-                report('  Upozorenje: usklađivanje po zvuku nije uspelo' + (f': {detail[-1][:200]}' if detail else '.'))
-                return False
-            synced = output.read_bytes()
+        synced = run_alass(tool, path, target)
+        if synced is None:
+            return False
         shifts = sync_verdict(old, cue_times(synced), duration)
+        if shifts is None:
+            report('  Usklađivanje po delovima je nepouzdano; probam jedan pomeraj za ceo titl…', flush=True)
+            synced = run_alass(tool, path, target, '--no-split')
+            if synced is None:
+                return False
+            shifts = sync_verdict(old, cue_times(synced), duration)
+            if shifts and max(abs(shift) for shift in shifts) > SYNC_WHOLE_MAX_SHIFT:
+                shifts = None
+            measured = None  # slabiji dokaz: nije dovoljan za automatsko preimenovanje videa
         if shifts is None:
             report(f'  Upozorenje: usklađivanje po zvuku dalo je nepouzdan rezultat; titl ostaje kakav je: {target.name}')
             return False
@@ -848,6 +897,9 @@ def rename_folders():
     return done
 
 
+ANY_LANGUAGE = '*'  # u choose(): najviše puta preuzet titl, ma koji da je jezik
+
+
 def choose(api, path, languages):
     params = search_params(path)
     if not ('query' in params or 'moviehash' in params):
@@ -856,13 +908,20 @@ def choose(api, path, languages):
     api.chosen_fps = None
     api.chosen_exact = False
     for lang in languages:
-        report(f"  Tražim [{lang}] {params.get('query', '')} {params.get('year', '')}…", flush=True)
+        report(f"  Tražim [{'bilo koji jezik' if lang == ANY_LANGUAGE else lang}] {params.get('query', '')} {params.get('year', '')}…", flush=True)
         page = 1
         args = dict(params, languages=lang)
         if 'imdb_id' in params:
             args = dict(imdb_id=params['imdb_id'], languages=lang)
             if 'moviehash' in params:
                 args['moviehash'] = params['moviehash']
+        elif 'parent_imdb_id' in params:
+            args.pop('query', None)  # serija se na serveru često vodi pod drugim (engleskim) nazivom
+        if lang == ANY_LANGUAGE:
+            del args['languages']
+            args.update(order_by='download_count', order_direction='desc')
+            if len(args.keys() & {'query', 'imdb_id', 'parent_imdb_id'}):
+                args.pop('moviehash', None)
         while True:
             if page > 1:
                 args['page'] = page
@@ -871,7 +930,8 @@ def choose(api, path, languages):
             for row in result['data']:
                 item = row['attributes']
                 files = item.get('files') or []
-                if item.get('language') != lang or len(files) != 1:
+                language = item.get('language')
+                if not language or lang not in (language, ANY_LANGUAGE) or len(files) != 1:
                     continue
                 # Samo strani delovi dijaloga ili mašinski prevod nisu upotrebljiv titl.
                 if item.get('foreign_parts_only') or item.get('machine_translated') or item.get('ai_translated'):
@@ -882,7 +942,9 @@ def choose(api, path, languages):
                 features = item.get('feature_details') or {}
                 if 'episode_number' in params and not exact:
                     parent = features.get('parent_title')
-                    if parent and not series_matches(params.get('query', ''), str(parent)):
+                    same_series = ('parent_imdb_id' in params
+                                   and str(features.get('parent_imdb_id') or '') == params['parent_imdb_id'])
+                    if parent and not same_series and not series_matches(params.get('query', ''), str(parent)):
                         continue
                 if 'episode_number' not in params:
                     if features.get('feature_type') in ('Episode', 'TV Series') or features.get('episode_number'):
@@ -910,17 +972,24 @@ def choose(api, path, languages):
                         continue
                 candidates.append((exact, fps_rank, release_score(path, item.get('release'), params.get('query', '')),
                                    not item.get('hearing_impaired'), bool(item.get('from_trusted')),
-                                   item.get('download_count') or 0, files[0]['file_id'], subtitle_fps))
+                                   item.get('download_count') or 0, files[0]['file_id'], subtitle_fps, language))
             if candidates:
-                best = max(candidates, key=lambda c: c[:7])
+                best = max(candidates, key=lambda c: c[5] if lang == ANY_LANGUAGE else c[:7])
                 api.chosen_fps = best[7]
                 api.chosen_exact = best[0]
-                return lang, best[6]
+                return best[8], best[6]
             if page >= int(result.get('total_pages') or 1):
-                if 'moviehash' in args and ('query' in args or 'imdb_id' in args):
+                if 'moviehash' in args and args.keys() & {'query', 'imdb_id', 'parent_imdb_id'}:
                     report('  Ponavljam pretragu bez otiska fajla…', flush=True)
                     del args['moviehash']
                     args.pop('page', None)
+                    page = 1
+                    continue
+                if 'parent_imdb_id' in args:
+                    report('  Ponavljam pretragu po nazivu…', flush=True)
+                    del args['parent_imdb_id']
+                    args.pop('page', None)
+                    args['query'] = params['query']
                     page = 1
                     continue
                 break
@@ -946,8 +1015,17 @@ def http_message(exc):
     return f'{stage} — HTTP {exc.code} {reason}' + (f' · {quota}' if quota else '')
 
 
-def to_utf8(data):
-    """Vraća (UTF-8 bajtovi, izvorna kodna strana ili None ako je već bio UTF-8)."""
+LANGUAGE_ENCODINGS = {
+    **dict.fromkeys(('fr', 'es', 'it', 'de', 'nl', 'pt-pt', 'pt-br', 'sv', 'da', 'no', 'fi', 'ca'), 'cp1252'),
+    **dict.fromkeys(('ru', 'uk', 'bg', 'mk'), 'cp1251'), **dict.fromkeys(('ar', 'fa'), 'cp1256'),
+    'el': 'cp1253', 'tr': 'cp1254', 'he': 'cp1255', 'zh-cn': 'gb18030', 'zh-tw': 'big5', 'ja': 'cp932', 'ko': 'cp949'}
+
+
+def to_utf8(data, lang=None):
+    """Vraća (UTF-8 bajtovi, izvorna kodna strana ili None ako je već bio UTF-8).
+
+    Za jezike iz LANGUAGE_ENCODINGS kodna strana se zna; inače se pogađa između cp1250 i cp1251.
+    """
     for bom, encoding in ((b'\xff\xfe', 'utf-16-le'), (b'\xfe\xff', 'utf-16-be')):
         if data.startswith(bom):
             try:
@@ -959,6 +1037,9 @@ def to_utf8(data):
         return data, None
     except UnicodeDecodeError:
         pass
+    encoding = LANGUAGE_ENCODINGS.get((lang or '').casefold())
+    if encoding:
+        return data.decode(encoding, errors='replace').encode('utf-8'), encoding.upper()
     cyrillic = data.decode('cp1251', errors='replace')
     # U latiničnom tekstu preovlađuju ASCII slova, a u ćiriličnom (cp1251) gotovo ih nema.
     cyrillic_letters = sum('\u0400' <= c <= '\u04ff' for c in cyrillic)
@@ -967,7 +1048,7 @@ def to_utf8(data):
     return data.decode(encoding, errors='replace').encode('utf-8'), encoding.upper()
 
 
-def download(api, file_id, target):
+def download(api, file_id, target, lang=None):
     try:
         data = api.call('download', {'file_id': file_id, 'sub_format': 'srt'})
         status = quota_status(data)
@@ -989,7 +1070,7 @@ def download(api, file_id, target):
         raise
     if len(data) > 10_000_000:
         raise ValueError('Odgovor nije ispravan SRT titl')
-    data, encoding = to_utf8(data)
+    data, encoding = to_utf8(data, lang)
     if not re.search(rb'\d+:\d\d:\d\d[,.]\d+\s*-->', data):
         raise ValueError('Odgovor nije ispravan SRT titl')
     if encoding:
@@ -1017,6 +1098,45 @@ def existing_subtitle(path):
                 and not ORIGINAL_TAG.search(name[len(stem):]) and entry.is_file()):
             return entry
     return None
+
+
+AI_SUFFIX = '.sr.ai.srt'
+FOREIGN_TAGS = {'en', 'eng', 'english', 'fr', 'fra', 'fre', 'es', 'spa', 'esp', 'ru', 'rus', 'it', 'ita'}
+
+
+def ai_subtitle(path):
+    """AI prevod pored videa, ako je to jedini titl na našim jezicima; inače None."""
+    ai = path.with_name(path.stem + AI_SUFFIX)
+    if ai.is_symlink() or not ai.is_file():
+        return None
+    stem = path.stem.casefold()
+    for entry in path.parent.iterdir():
+        name = entry.stem.casefold()
+        if entry == ai or entry.suffix.casefold() not in SUBTITLE_EXTENSIONS or not name.startswith(stem):
+            continue
+        tags = name[len(stem):]
+        if (SUBTITLE_TAGS.fullmatch(tags) and not ORIGINAL_TAG.search(tags)
+                and not set(re.split(r'[. _-]+', tags)) & FOREIGN_TAGS):
+            return None
+    return ai
+
+
+def replace_ai(api, path):
+    """Traži pravi hr/sr/bs titl za video sa AI prevodom; vraća putanju novog titla ili None.
+
+    AI prevod se ne briše, već dobija nastavak .bak, da ga plejer ne nudi.
+    """
+    ai = ai_subtitle(path)
+    match = ai and choose(api, path, [lang for lang in LANGS if lang != 'en'])
+    if not match:
+        return None
+    lang, file_id = match
+    target = path.with_name(f'{path.stem}.{lang}.srt')
+    download(api, file_id, target)
+    ai.replace(ai.with_name(ai.name + '.bak'))
+    target = finish(api, path, target, getattr(api, 'chosen_fps', None))
+    report(f'Sačuvan: {target} (umesto AI prevoda)')
+    return target
 
 
 MARK = 'Titlovi nisu pronadjeni.txt'
@@ -1133,7 +1253,7 @@ def main():
   titlovi --sync ~/Filmovi                    uskladi postojeće titlove (FPS i govor)
   titlovi --fix-naming ~/Filmovi              preimenuj video sa titlom u „Naziv (godina)“
   titlovi --fix-naming --dry-run ~/Filmovi    samo prikaži šta bi se preimenovalo
-  titlovi --translate ~/Filmovi/Film          AI prevod engleskog titla na srpski (samo ručno)
+  titlovi --translate ~/Filmovi/Film          AI prevod stranog titla na srpski (samo ručno)
   titlovi --pomoc                             ova pomoć
 
 podešavanja i monitor:
@@ -1153,7 +1273,8 @@ podešavanja i monitor:
                         help='ne traži titlove, već svaki film koji ima titl preimenuj u „Naziv (godina)“ '
                              'zajedno sa titlovima i .nfo fajlom (epizode se ne diraju)')
     parser.add_argument('--translate', '--prevedi', action='store_true',
-                        help='AI prevod engleskog titla na srpski preko Claude Code-a (tvoja pretplata), '
+                        help='AI prevod engleskog titla (ako ga nema: fr, es, ru, it, pa bilo koji) na srpski '
+                             'preko Claude Code-a (tvoja pretplata), '
                              'samo za video bez titla na hr/sr/bs; prevod se čuva kao <video>.sr.ai.srt')
     args = parser.parse_args()
     if not args.folder.is_dir():
@@ -1241,6 +1362,20 @@ podešavanja i monitor:
                     saved += result == 'preuzet'
                     continue
                 subtitle = existing_subtitle(path)
+                if subtitle and ai_subtitle(path) and not stopped and not (api is not None and api.exhausted is True):
+                    report('  Postoji samo AI prevod; tražim pravi titl.')
+                    if api is None:
+                        api = API()
+                    if args.dry_run:
+                        match = choose(api, path, [lang for lang in LANGS if lang != 'en'])
+                        report(f'  Pronađen: {path.stem}.{match[0]}.srt' if match else '  Nema pravog titla.')
+                    elif replace_ai(api, path):
+                        saved += 1
+                        if api.quota_after_download:
+                            report('  Kvota posle preuzimanja:', api.quota_after_download)
+                    else:
+                        report('  Nema pravog titla; ostaje AI prevod.')
+                    continue
                 if subtitle:
                     if not stopped:
                         report('  Preskačem, titl već postoji:', subtitle.name)

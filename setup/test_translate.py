@@ -20,9 +20,14 @@ class FakeClaude:
 
     def __init__(self, drop=False, error=None, structured=True):
         self.calls = []
+        self.glossary_calls = []
         self.drop, self.error, self.structured = drop, error, structured
 
     def __call__(self, command, input, **kwargs):
+        if 'Prevedi ove replike' not in input:
+            self.glossary_calls.append(input)
+            data = {'terms': [{'source': 'Day', 'target': f'DAN{len(self.glossary_calls)}'}], 'notes': ['Ana je žena.']}
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'structured_output': data}), stderr='')
         self.calls.append((command, input, kwargs))
         if self.error:
             reply = {'type': 'result', 'is_error': True, 'result': self.error}
@@ -51,6 +56,8 @@ class TestTranslate(TestCase):
         self.enterContext(patch('titlovi.probe', return_value=(23.976, 3600.0, frozenset())))
         self.enterContext(patch('titlovi.setting', return_value=None))
         self.enterContext(patch('translate.claude_path', return_value='/usr/bin/claude'))
+        self.enterContext(patch('translate.GLOSSARY_DIR', self.dir / 'recnik'))
+        self.audio = self.enterContext(patch('translate.audio_language', return_value=None))
         self.api = Mock()
         self.choose = self.enterContext(patch('titlovi.choose', return_value=None))
 
@@ -139,23 +146,128 @@ class TestTranslate(TestCase):
         self.assertFalse(self.out.exists())
 
     def test_embedded_then_opensubtitles_english(self):
-        with patch('translate.embedded_english', return_value=3), \
+        with patch('translate.embedded_sources', return_value={'fr': 2, 'en': 3}), \
                 patch('translate.extract_embedded', return_value=srt(['From the movie.'])) as extract:
             self.assertEqual(self.run_video(), 'preveden')
         extract.assert_called_once_with(self.video, 3)
         self.out.unlink()
         self.choose.side_effect = [None, ('en', 9)]
 
-        def fake_download(api, file_id, target):
+        def fake_download(api, file_id, target, lang=None):
             target.write_text(srt(['Downloaded.']))
-        with patch('translate.embedded_english', return_value=None), \
+        with patch('translate.embedded_sources', return_value={}), \
                 patch('titlovi.download', side_effect=fake_download), patch('titlovi.repair') as repair:
             self.assertEqual(self.run_video(), 'preveden')
         repair.assert_called_once()
         self.assertIn('SR:Downloaded.', self.out.read_text())
 
-    def test_no_english_source(self):
-        with patch('translate.embedded_english', return_value=None):
+    def test_fallback_language_from_opensubtitles(self):
+        self.choose.side_effect = [None, None, ('es', 9)]
+
+        def fake_download(api, file_id, target, lang=None):
+            self.assertEqual(lang, 'es')
+            target.write_text(srt(['¿Qué pasa, señor?', 'Subtítulos por Pepe']))
+        claude = FakeClaude()
+        with patch('translate.embedded_sources', return_value={}), \
+                patch('titlovi.download', side_effect=fake_download), patch('titlovi.repair') as repair:
+            self.assertEqual(self.run_video(claude), 'preveden')
+        repair.assert_called_once()
+        self.assertEqual([call.args[2] for call in self.choose.call_args_list],
+                         [['hr', 'sr', 'bs'], ['en'], ['fr', 'es', 'ru', 'it']])
+        command = claude.calls[0][0]
+        self.assertIn('sa španskog na srpski', command[command.index('--system-prompt') + 1])
+        self.assertEqual([text for _, text in tr.parse_srt(self.out.read_text())], ['SR:¿Qué pasa, señor?'])
+        self.assertEqual(sorted(self.dir.iterdir()), sorted([self.video, self.out]))  # strani titl ne ostaje
+
+    def test_any_language_is_last_resort(self):
+        self.choose.side_effect = [None, None, None, ('pt-BR', 9)]
+        claude = FakeClaude()
+        with patch('translate.embedded_sources', return_value={}), patch('titlovi.repair'), \
+                patch('titlovi.download', side_effect=lambda a, i, target, lang: target.write_text(srt(['Olá.']))):
+            self.assertEqual(self.run_video(claude), 'preveden')
+        self.assertEqual(self.choose.call_args.args[2], [t.ANY_LANGUAGE])
+        command = claude.calls[0][0]
+        self.assertIn('sa jezika sa oznakom „pt-BR“ na srpski', command[command.index('--system-prompt') + 1])
+
+    def test_failed_fallback_leaves_no_subtitle(self):
+        self.choose.side_effect = [None, None, ('fr', 9)]
+        with patch('translate.embedded_sources', return_value={}), patch('titlovi.repair'), \
+                patch('titlovi.download', side_effect=lambda a, i, target, lang: target.write_text(srt(['Oui.']))), \
+                self.assertRaises(tr.TranslationError):
+            self.run_video(FakeClaude(error='Usage limit reached'))
+        self.assertIsNone(t.existing_subtitle(self.video))
+
+    def test_local_fallback_only_without_english(self):
+        (self.dir / 'Neki.Film.2020.720p.WEBRip.fr.srt').write_bytes(srt(['Où est le garçon ?']).encode('cp1252'))
+        with patch('translate.embedded_sources', return_value={}):
+            self.assertEqual(self.run_video(), 'preveden')
+        self.assertIn('SR:Où est le garçon ?', self.out.read_text())
+        self.out.unlink()
+        self.english(['Where is the boy?'])
+        self.assertEqual(self.run_video(), 'preveden')
+        self.assertIn('SR:Where is the boy?', self.out.read_text())
+
+    def test_spoken_language_first(self):
+        self.english(['Hello.'])
+        (self.dir / 'Neki.Film.2020.720p.WEBRip.fr.srt').write_text(srt(['Bonjour.']))
+        self.audio.return_value = 'fr'
+        with patch('translate.embedded_sources', return_value={}):
+            self.assertEqual(self.run_video(), 'preveden')
+        self.assertIn('SR:Bonjour.', self.out.read_text())
+
+    def test_glossary_for_movie(self):
+        self.english([f'Line {i}' for i in range(tr.CHUNK + 5)])
+        claude = FakeClaude()
+        self.run_video(claude)
+        self.assertEqual(len(claude.glossary_calls), 1)
+        self.assertTrue(all('DAN1' in prompt and 'Ana je žena.' in prompt for _, prompt, _ in claude.calls))
+        self.assertFalse(tr.GLOSSARY_DIR.exists())
+        self.out.unlink()
+        self.english(['Short.'])
+        claude = FakeClaude()
+        self.run_video(claude)
+        self.assertEqual(claude.glossary_calls, [])
+
+    def test_glossary_kept_between_episodes(self):
+        claude = FakeClaude()
+        for number in (1, 2):
+            self.video = self.dir / f'Serija.S01E0{number}.mkv'
+            self.video.write_bytes(b'v')
+            self.video.with_suffix('.en.srt').write_text(srt(['Day.']))
+            self.assertEqual(self.run_video(claude), 'preveden')
+        self.assertIn('DAN1', claude.glossary_calls[1])       # ranija odluka je prosleđena
+        self.assertIn('DAN1', claude.calls[1][1])             # i ima prednost nad novom
+        self.assertNotIn('DAN2', claude.calls[1][1])
+        (tr.GLOSSARY_DIR / 'serija.json').write_text('pokvareno')
+        self.video.with_name('Serija.S01E02.sr.ai.srt').unlink()
+        self.assertEqual(self.run_video(claude), 'preveden')
+
+    def test_glossary_failure_does_not_stop_translation(self):
+        self.english([f'Line {i}' for i in range(tr.CHUNK + 5)])
+        real = tr.ask_claude
+
+        def ask(prompt, lang='en', system=tr.SYSTEM, schema=tr.SCHEMA):
+            if schema is tr.GLOSSARY_SCHEMA:
+                raise tr.TranslationError('x', fatal=fatal)
+            return real(prompt, lang, system, schema)
+        with patch('translate.ask_claude', side_effect=ask):
+            fatal = True
+            with self.assertRaises(tr.TranslationError):
+                self.run_video()
+            fatal = False
+            self.assertEqual(self.run_video(), 'preveden')
+
+    def test_embedded_sources(self):
+        streams = [dict(index=2, codec_name='subrip', tags={'language': 'fre'}, disposition={'forced': 1}),
+                   dict(index=3, codec_name='hdmv_pgs_subtitle', tags={'language': 'eng'}),
+                   dict(index=4, codec_name='subrip', tags={'language': 'fre'}),
+                   dict(index=5, codec_name='ass', tags={'language': 'rus'}),
+                   dict(index=6, codec_name='subrip', tags={'language': 'ger'})]
+        with patch('translate.subprocess.run', return_value=SimpleNamespace(stdout=json.dumps({'streams': streams}))):
+            self.assertEqual(tr.embedded_sources(self.video), {'fr': 4, 'ru': 5})
+
+    def test_no_source(self):
+        with patch('translate.embedded_sources', return_value={}):
             self.assertEqual(self.run_video(), 'preskočen')
         self.assertFalse(self.out.exists())
 
@@ -172,3 +284,16 @@ class TestTranslate(TestCase):
                 self.assertRaises(SystemExit) as exit_:
             t.main()
         self.assertEqual(exit_.exception.code, 1)
+
+
+class TestAudioLanguage(TestCase):
+    def test_default_track_decides(self):
+        def probe(*streams):
+            return patch('translate.subprocess.run',
+                         return_value=SimpleNamespace(stdout=json.dumps({'streams': list(streams)})))
+        eng = dict(index=1, tags={'language': 'eng'}, disposition={'default': 0})
+        fre = dict(index=2, tags={'language': 'fre'}, disposition={'default': 1})
+        for streams, expected in (((eng, fre), 'fr'), ((eng,), 'en'), ((), None),
+                                  ((dict(index=1, tags={'language': 'ger'}),), None), ((dict(index=1),), None)):
+            with self.subTest(expected=expected), probe(*streams):
+                self.assertEqual(tr.audio_language(Path('x.mkv')), expected)

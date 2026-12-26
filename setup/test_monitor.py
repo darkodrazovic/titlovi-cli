@@ -36,6 +36,29 @@ class Monitor(TestCase):
         self.scan()
         self.assertEqual(self.choose.call_count, 2)
 
+    def test_ai_translation_replaced_later(self):
+        ai = self.root / 'Most.sr.ai.srt'
+        ai.write_text('ai')
+        self.api.return_value.exhausted = False
+        with patch('monitor.t.replace_ai', return_value=None) as replace:
+            self.scan()
+            replace.assert_not_called()            # prevod je svež
+            week = time.time() - 8 * 86400
+            os.utime(ai, (week, week))
+            self.scan()
+            self.scan()
+            replace.assert_called_once()           # sledeća provera tek za nedelju dana
+            self.state['ai_checked'][str(self.video)] = week
+            replace.side_effect = OSError('mreža')
+            self.scan()
+            self.assertGreater(self.state['until'], time.time())
+            self.state = {}
+            replace.reset_mock(side_effect=True)
+            old = time.time() - 200 * 86400
+            os.utime(ai, (old, old))
+            self.scan()
+            replace.assert_not_called()            # posle pola godine odustaje
+
     def test_busy_or_changed(self):
         self.scan()
         self.idle.return_value = False
@@ -312,3 +335,35 @@ class Monitor(TestCase):
         self.assertFalse((season / 'poster.jpg').exists())
         self.assertTrue(loose.exists())
         self.assertFalse((self.root / 'Serija (2019)').exists())
+
+
+class TestEmbeddedMove(TestCase):
+    def run_scan(self, languages, inside, organize=True):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'Downloads'
+            root.mkdir()
+            video = root / 'Film 2026 1080p WEB-DL.mkv'
+            video.write_bytes(b'x')
+            with patch.object(m, 'DOWNLOADS', root), patch.object(m, 'ORGANIZE_DOWNLOADS', organize), \
+                    patch.object(m.t, 'MIN_VIDEO_BYTES', 1), patch.object(m, 'idle', return_value=True), \
+                    patch.object(m.t, 'search_languages', return_value=(languages, inside)) as search, \
+                    patch.object(m.t, 'API') as api, patch.object(m.t, 'choose', return_value=None), \
+                    patch.object(m.t, 'rename_folders'), patch.object(m.t, 'report'):
+                api.return_value.exhausted = False
+                state = {}
+                for _ in range(3):
+                    m.scan((root,), state)
+                expected = root / 'Film (2026)' / video.name if organize else video
+                self.assertTrue(expected.is_file())
+                self.assertEqual(video.exists(), not organize)
+                self.assertEqual(list(state['embedded']), [str(expected)])
+                self.assertEqual(search.call_count, 1)
+
+    def test_embedded_preferred_language(self):
+        self.run_scan((), 'hr')
+
+    def test_embedded_english_without_better_match(self):
+        self.run_scan(('hr', 'sr', 'bs'), 'en')
+
+    def test_organizing_disabled(self):
+        self.run_scan((), 'hr', organize=False)
