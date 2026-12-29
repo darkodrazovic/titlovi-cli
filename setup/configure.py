@@ -94,7 +94,8 @@ if not folders:
 print("\nUređivanje foldera u ~/Downloads")
 print("Monitor može da preimenuje folder sa filmom u Naziv Filma (godina) i iz njega obriše slike")
 print("i .txt fajlove, a video koji je direktno u ~/Downloads da premesti u novi folder tog imena")
-print("kada pronađe titl. Ostali folderi se ne diraju.")
+print("kada pronađe titl. Kad je titl preuzet, preveden ili ugrađen, folder filma premešta u ~/Filmovi.")
+print("Ostali folderi se ne diraju.")
 organize = config.get("organize_downloads", True) is not False
 while True:
     answer = input("Uključiti ovu mogućnost? " + ("[D/n]" if organize else "[d/N]") + ": ").strip().casefold()

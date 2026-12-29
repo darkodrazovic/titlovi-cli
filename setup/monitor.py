@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -42,6 +43,7 @@ RECHECK_MINUTES = 5
 
 
 DOWNLOADS = Path.home() / 'Downloads'
+MOVIES = Path.home() / 'Filmovi'
 SUBTITLE_SUFFIXES = {'.srt', '.ass', '.ssa', '.sub', '.idx', '.vtt', '.sup', '.smi', '.sami', '.sbv', '.ttml'}
 
 
@@ -194,6 +196,78 @@ def move_to_movie_folder(path):
     except OSError as exc:
         t.report('Downloads: organizacija nije uspela:', exc)
         return path
+
+
+def translated_folders():
+    """Folderi filmova u ~/Downloads sa AI prevodom (titlovi --translate); video iz korena dobija folder."""
+    for entry in sorted(DOWNLOADS.iterdir()):
+        if entry.is_symlink() or entry.is_dir() and t.blocked(entry):
+            continue
+        for video in sorted(entry.iterdir()) if entry.is_dir() else [entry]:
+            if t.is_movie_video(video) and t.ai_subtitle(video) and friendly_movie_folder(video) and idle(video):
+                yield organize_download(move_to_movie_folder(video)).parent
+
+
+def movable(folder, embedded):
+    """Da li je folder direktno u ~/Downloads, sa imenom "Naziv (godina)" i filmom koji ima titl (i ugrađen)."""
+    return (folder.is_dir() and not folder.is_symlink() and folder.parent.resolve() == DOWNLOADS.resolve()
+            and bool(t.FOLDER_TITLE.fullmatch(folder.name))
+            and any(t.is_movie_video(video) and t.rename_target(video) == folder.name
+                    and (video.resolve() in embedded or t.existing_subtitle(video)) for video in folder.iterdir()))
+
+
+def move_folder(folder):
+    """Premešta folder u ~/Filmovi. Vraća razlog ako to sada nije moguće, inače None."""
+    target = MOVIES / folder.name
+    if not MOVIES.is_dir():
+        return f'{MOVIES} ne postoji ili nije dostupan'
+    if target.exists() or target.is_symlink():
+        return f'već postoji {target}'
+    if not all(idle(file) for file in folder.rglob('*') if file.is_file()):
+        return 'fajl je zauzet'
+    # ~/Filmovi može biti na drugom disku, gde move kopira: dok traje, folder ima skriveno ime,
+    # pa se ispod pravog imena nikad ne vidi nedovršen film.
+    partial = MOVIES / f'.{folder.name}.titlovi'
+    if partial.exists():
+        shutil.rmtree(partial)  # ostatak prekinutog kopiranja; izvor je i dalje ceo
+    if folder.stat().st_dev == MOVIES.stat().st_dev:
+        os.rename(folder, target)
+    else:
+        shutil.copytree(folder, partial, symlinks=True)
+        os.rename(partial, target)
+        shutil.rmtree(folder)
+    t.report('Downloads: premešten folder u', target)
+    return None
+
+
+def move_finished(state):
+    """Premešta u ~/Filmovi foldere sa preuzetim, prevedenim ili ugrađenim titlom; neuspele pamti za sledeću proveru."""
+    old = state.get('to_move')
+    pending = state['to_move'] = dict(old) if isinstance(old, dict) else {}
+    if DOWNLOADS.is_symlink() or not DOWNLOADS.is_dir() or t.blocked(DOWNLOADS):
+        return
+    # Video čiji je ugrađen titl dovoljan (remember_embedded), i iz ranijih provera.
+    embedded = {Path(key).resolve() for key in state.get('embedded') or {}}
+    try:
+        for video in sorted(embedded):
+            if movable(video.parent, embedded) and not t.blocked(video.parent):
+                pending.setdefault(str(video.parent), None)
+        for folder in translated_folders():
+            pending.setdefault(str(folder), None)
+    except FAILURES as exc:
+        t.report('Downloads: ne mogu da proverim obrađene filmove:', exc)
+    for key, last in list(pending.items()):
+        folder = Path(key)
+        try:
+            reason = move_folder(folder) if movable(folder, embedded) else None
+        except FAILURES as exc:
+            reason = str(exc)
+        if reason is None:
+            del pending[key]
+            continue
+        if reason != last:  # isti razlog se ne ponavlja u logu svakih 5 minuta
+            t.report(f'Downloads: ne premeštam {folder}: {reason}')
+        pending[key] = reason
 
 
 def signature(path):
@@ -386,6 +460,8 @@ def scan(roots, state):
                     path = move_to_movie_folder(path)
                 target = path.with_name(f'{path.stem}.{lang}.srt')
                 t.download(api, file_id, target)
+                if ORGANIZE_DOWNLOADS and downloads_place(path):
+                    state.setdefault('to_move', {})[str(path.parent)] = None
                 target = t.finish(api, path, target, getattr(api, 'chosen_fps', None))
                 saved += 1
                 t.report('Sačuvan:', target)
@@ -431,6 +507,12 @@ def load_state(file):
     return {}
 
 
+def save_state(file, state):
+    with tempfile.NamedTemporaryFile('w', dir=STATE, delete=False) as out:
+        json.dump(state, out)
+    os.replace(out.name, file)
+
+
 def main():
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (STATE / 'lock').open('a') as lock:
@@ -442,10 +524,11 @@ def main():
         state = load_state(file)
         t.report('Počinje provera foldera.')
         scan(ROOTS, state)
+        if ORGANIZE_DOWNLOADS:
+            save_state(file, state)  # premeštanje na drugi disk može da potraje ili da bude prekinuto
+            move_finished(state)
         t.report('Provera završena.')
-        with tempfile.NamedTemporaryFile('w', dir=STATE, delete=False) as out:
-            json.dump(state, out)
-        os.replace(out.name, file)
+        save_state(file, state)
 
 
 if __name__ == '__main__':

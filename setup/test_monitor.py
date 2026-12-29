@@ -337,6 +337,106 @@ class Monitor(TestCase):
         self.assertFalse((self.root / 'Serija (2019)').exists())
 
 
+class TestMoveToMovies(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.downloads = Path(tmp.name).resolve() / 'Downloads'
+        self.movies = self.downloads.parent / 'Filmovi'
+        self.downloads.mkdir()
+        self.movies.mkdir()
+        for args in ((m, 'DOWNLOADS', self.downloads), (m, 'MOVIES', self.movies),
+                     (m, 'ORGANIZE_DOWNLOADS', True), (m.t, 'MIN_VIDEO_BYTES', 1)):
+            self.enterContext(patch.object(*args))
+        self.idle = self.enterContext(patch.object(m, 'idle', return_value=True))
+        self.report = self.enterContext(patch.object(m.t, 'report'))
+
+    def movie(self, folder, stem='Film.2020.1080p', subtitle='.sr.srt'):
+        folder = self.downloads / folder
+        folder.mkdir(exist_ok=True)
+        (folder / f'{stem}.mkv').write_bytes(b'x')
+        if subtitle:
+            (folder / (stem + subtitle)).write_text('titl')
+        return folder
+
+    def test_downloaded_through_main(self):
+        self.movie('Film.2020.1080p', subtitle=None)
+        with patch.object(m, 'STATE', self.downloads.parent / 'state'), patch.object(m, 'ROOTS', (self.downloads,)), \
+                patch.object(m.t, 'API') as api, patch.object(m.t, 'choose', return_value=('sr', 1)), \
+                patch.object(m.t, 'search_languages', return_value=(('sr',), None)), \
+                patch.object(m.t, 'finish', side_effect=lambda api, path, target, fps: target), \
+                patch.object(m.t, 'download', side_effect=lambda api, i, target: target.write_text('titl')):
+            api.return_value.exhausted = False
+            m.main()
+            m.main()
+        self.assertEqual(sorted(p.name for p in (self.movies / 'Film (2020)').iterdir()),
+                         ['Film.2020.1080p.mkv', 'Film.2020.1080p.sr.srt'])
+        self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_translated(self):
+        self.movie('Film.2020.1080p', subtitle='.sr.ai.srt')
+        (self.downloads / 'Drugi.2010.mkv').write_bytes(b'x')
+        (self.downloads / 'Drugi.2010.sr.ai.srt').write_text('ai')
+        self.movie('Tudji (2011)', 'Tudji.2011')  # titl nije preuzeo monitor
+        stop = self.movie('Stop.2012', 'Stop.2012', '.sr.ai.srt') / 'Ne trazi titlove.txt'
+        stop.touch()
+        m.move_finished({})
+        self.assertEqual(sorted(p.name for p in self.movies.iterdir()), ['Drugi (2010)', 'Film (2020)'])
+        self.assertEqual([p.name for p in self.downloads.iterdir() if p != stop.parent], ['Tudji (2011)'])
+        self.assertTrue(stop.exists())
+
+    def test_embedded_through_scan(self):
+        self.movie('Film.2020.1080p', subtitle=None)
+        (self.downloads / 'Drugi.2010.mkv').write_bytes(b'x')
+        self.movie('Serija.S01', 'Serija.2019.S01E02', subtitle=None)
+        state = {}
+        with patch.object(m.t, 'search_languages', return_value=((), 'hr')), patch.object(m.t, 'API') as api:
+            for _ in range(2):
+                m.scan((self.downloads,), state)
+                state = m.json.loads(m.json.dumps(state))
+                m.move_finished(state)
+            api.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.movies.iterdir()), ['Drugi (2010)', 'Film (2020)'])
+        self.assertEqual([p.name for p in self.downloads.iterdir()], ['Serija.S01'])
+        self.assertEqual(state['to_move'], {})
+
+    def test_other_disk(self):
+        folder = self.movie('Film (2020)')
+        (self.movies / '.Film (2020).titlovi').mkdir()  # ostatak prekinutog kopiranja
+        state = {'to_move': {str(folder): None}}
+        real = Path.stat
+
+        def fake(path, **kwargs):
+            info = real(path, **kwargs)
+            return os.stat_result(list(info[:2]) + [info[2] + 1] + list(info[3:])) if path == self.movies else info
+        with patch.object(Path, 'stat', fake), \
+                patch.object(m.shutil, 'copytree', side_effect=OSError('disk pun')):
+            m.move_finished(state)
+        self.assertTrue(folder.exists())
+        self.assertEqual(state['to_move'], {str(folder): 'disk pun'})
+        with patch.object(Path, 'stat', fake):
+            m.move_finished(state)
+        self.assertEqual([p.name for p in self.movies.iterdir()], ['Film (2020)'])
+        self.assertFalse(folder.exists())
+        self.assertEqual(state['to_move'], {})
+
+    def test_not_moved(self):
+        folder = self.movie('Film (2020)')
+        other = self.movie('Film.2020.720p')   # preimenovanje nije uspelo
+        state = {'to_move': {str(folder): None, str(other): None, str(self.downloads): None}}
+        self.idle.return_value = False
+        m.move_finished(state)
+        self.assertEqual(list(state['to_move']), [str(folder)])
+        self.idle.return_value = True
+        (self.movies / 'Film (2020)').mkdir()
+        self.report.reset_mock()
+        m.move_finished(state)
+        m.move_finished(state)
+        self.report.assert_called_once()
+        self.assertTrue(folder.exists() and other.exists())
+        self.assertEqual(list((self.movies / 'Film (2020)').iterdir()), [])
+
+
 class TestEmbeddedMove(TestCase):
     def run_scan(self, languages, inside, organize=True):
         with TemporaryDirectory() as tmp:
